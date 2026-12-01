@@ -61,6 +61,8 @@ window.__ModuleLoader__.load({
       compactHint: 'Put each chat title and its time on one line',
       autoOrganize: 'Auto-organize',
       autoOrganizeHint: 'Hide chats that agents and subagents created',
+      clearAll: 'Clear notifications',
+      clearAllHint: 'Mark every finished chat as seen. New activity brings it back.',
       hiddenAgents: 'Agent chats hidden: {n}',
       reorderColumn: 'Drag to reorder columns',
       switchProject: 'Switch project',
@@ -111,6 +113,8 @@ window.__ModuleLoader__.load({
       compactHint: 'Título e horário da conversa na mesma linha',
       autoOrganize: 'Organizar automaticamente',
       autoOrganizeHint: 'Ocultar conversas criadas por agentes e subagentes',
+      clearAll: 'Limpar notificações',
+      clearAllHint: 'Marcar todas as conversas concluídas como vistas. Nova atividade as traz de volta.',
       hiddenAgents: 'Conversas de agente ocultas: {n}',
       reorderColumn: 'Arraste para reordenar as colunas',
       switchProject: 'Trocar de projeto',
@@ -550,6 +554,62 @@ window.__ModuleLoader__.load({
     }
 
     /** Funnel: the board keeps its attention by filtering out agent runs. */
+    const DISMISS_KEY = 'dsh.board.badgeDismissed';
+
+    /** Session ids the badge should ignore, with the updatedAt they were dismissed at. */
+    function readDismissed() {
+      try {
+        const raw = window.localStorage.getItem(DISMISS_KEY);
+        const parsed = raw ? JSON.parse(raw) : {};
+        return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+      } catch (_error) {
+        return {};
+      }
+    }
+
+    function writeDismissed(value) {
+      try {
+        window.localStorage.setItem(DISMISS_KEY, JSON.stringify(value));
+      } catch (_error) {
+        /* storage is optional */
+      }
+    }
+
+    /**
+     * The set of session ids currently dismissed from the badge. An entry only
+     * holds while the session's updatedAt is unchanged, so a new run re-raises it.
+     */
+    function useDismissed(byId) {
+      const [store, setStore] = React.useState(() => readDismissed());
+      const live = React.useMemo(() => {
+        const set = new Set();
+        for (const id of Object.keys(store)) {
+          const row = byId[id];
+          if (row && Number(row.updatedAt) === Number(store[id])) set.add(id);
+        }
+        return set;
+      }, [store, byId]);
+      const clearAll = React.useCallback(
+        (sessions) => {
+          const next = { ...store };
+          for (const id of sessions) next[id] = Number(byId[id] && byId[id].updatedAt) || 0;
+          writeDismissed(next);
+          setStore(next);
+        },
+        [store, byId],
+      );
+      return { dismissed: live, clearAll };
+    }
+
+    function IconCheckAll() {
+      return h(
+        'svg',
+        { width: 15, height: 15, viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': true, focusable: false },
+        h('path', { d: 'M2.5 8.5l2.5 2.5 4.5-5', stroke: 'currentColor', strokeWidth: 1.4, strokeLinecap: 'round', strokeLinejoin: 'round' }),
+        h('path', { d: 'M8 8.5l2.5 2.5 4.5-5', stroke: 'currentColor', strokeWidth: 1.4, strokeLinecap: 'round', strokeLinejoin: 'round' }),
+      );
+    }
+
     function IconOrganize() {
       return h(
         'svg',
@@ -809,6 +869,20 @@ window.__ModuleLoader__.load({
       const [notice, setNotice] = React.useState(null);
       const [flash, setFlash] = React.useState(null);
       const [compact, setCompact] = React.useState(() => readFlag(COMPACT_KEY));
+      const badgeState = useDismissed(byId);
+      const badgeClear = badgeState.clearAll;
+      // Sessions the badge counts as unseen: a completion the user has not dismissed.
+      // Subagent runs never enter the badge, so they never enter this list.
+      const unseen = React.useMemo(() => {
+        const list = [];
+        if (!statuses || typeof statuses.forEach !== 'function') return list;
+        statuses.forEach((status, id) => {
+          const row = byId[id];
+          if (!row || row.blank === true || row.origin === 'subagent') return;
+          if (status && status.completionUnread && !badgeState.dismissed.has(id)) list.push(id);
+        });
+        return list;
+      }, [statuses, byId, badgeState.dismissed]);
       const [hideAgents, setHideAgents] = React.useState(() => readFlagDefault(HIDE_AGENT_KEY, true));
       const [columnOrder, setColumnOrder] = React.useState(() => {
         const ids = COLUMNS.map((column) => column.id);
@@ -1252,6 +1326,19 @@ window.__ModuleLoader__.load({
           h(IconOrganize),
           t('autoOrganize'),
         ),
+        h(
+          'button',
+          {
+            type: 'button',
+            className: 'dshboard-btn',
+            disabled: unseen.length === 0,
+            title: t('clearAllHint'),
+            'aria-label': t('clearAll') + ': ' + t('clearAllHint'),
+            onClick: () => badgeClear(unseen),
+          },
+          h(IconCheckAll),
+          t('clearAll'),
+        ),
         searchOpen
           ? h(
               'div',
@@ -1432,6 +1519,11 @@ window.__ModuleLoader__.load({
         return null;
       }, [byId]);
 
+      // Ids the user cleared from the badge. Only the Host clears a completion for
+      // real (by opening the session), so this is a local dismiss: a session comes
+      // back once it reports a new completion, tracked by its updatedAt stamp.
+      const { dismissed } = useDismissed(byId);
+
       let waiting = 0;
       let finished = 0;
       if (statuses && typeof statuses.forEach === 'function') {
@@ -1439,11 +1531,15 @@ window.__ModuleLoader__.load({
           if (!status || id === currentId) return;
           const row = byId[id];
           if (!row || row.blank === true) return;
+          // Subagent runs finish like any session and would otherwise each add a
+          // badge entry that only opening the run clears. Auto-organize already keeps
+          // them off the board; the badge follows the same rule.
+          if (row.origin === 'subagent') return;
           if (status.pendingInteraction) {
             waiting += 1;
             return;
           }
-          if (status.completionUnread) finished += 1;
+          if (status.completionUnread && !dismissed.has(id)) finished += 1;
         });
       }
 
